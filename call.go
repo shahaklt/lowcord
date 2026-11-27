@@ -14,6 +14,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 )
 
 func callHelper() string {
@@ -26,6 +28,54 @@ func callHelper() string {
 		return ""
 	}
 	return p
+}
+
+// Preferred microphone for calls: a case-insensitive substring of the
+// device name (e.g. "c920"). Empty means the Windows default.
+func micPath() string {
+	d, _ := os.UserConfigDir()
+	return filepath.Join(d, "lowcord", "mic.txt")
+}
+
+func loadMic() string {
+	b, _ := os.ReadFile(micPath())
+	return strings.TrimSpace(string(b))
+}
+
+func saveMic(name string) error {
+	if name == "" {
+		err := os.Remove(micPath())
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	os.MkdirAll(filepath.Dir(micPath()), 0o700)
+	return os.WriteFile(micPath(), []byte(name), 0o600)
+}
+
+// micTest opens the call mic inside the real call engine for 4 seconds and
+// returns the device it got and the peak level heard (0..1).
+func micTest() (device string, peak float64, err error) {
+	h := callHelper()
+	if h == "" {
+		return "", 0, errors.New("lowcord-call.exe not found next to lowcord.exe")
+	}
+	cmd := exec.Command(h, "mictest", "https://discord.com/robots.txt")
+	cmd.Env = append(os.Environ(), "LOWCORD_CALL_MIC="+loadMic())
+	out, err := cmd.Output()
+	if err != nil && len(out) == 0 {
+		return "", 0, err
+	}
+	parts := strings.SplitN(strings.TrimSpace(string(out)), "|", 3)
+	if len(parts) != 3 {
+		return "", 0, errors.New("no result from the call engine")
+	}
+	if parts[0] != "OK" {
+		return "", 0, errors.New(parts[1])
+	}
+	peak, _ = strconv.ParseFloat(parts[2], 64)
+	return parts[1], peak, nil
 }
 
 func browserPath() string {
@@ -66,7 +116,7 @@ func openCallWindow(mode, url, token string) (helper bool, err error) {
 	var cmd *exec.Cmd
 	if h := callHelper(); h != "" {
 		cmd = exec.Command(h, mode, url)
-		cmd.Env = append(os.Environ(), "LOWCORD_CALL_TOKEN="+token)
+		cmd.Env = append(os.Environ(), "LOWCORD_CALL_TOKEN="+token, "LOWCORD_CALL_MIC="+loadMic())
 		helper = true
 	} else {
 		b := browserPath()

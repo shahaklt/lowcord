@@ -196,7 +196,11 @@ voice
   /call [n|name]  call the open DM, or a DM by number/name
   /vc [n|name]    list / join voice channels in the current server
   /answer         pick up the last incoming call
+  /mic [name]     pick the call mic by name (e.g. /mic c920); /mic default resets
+  /mictest        open the call mic for 4 s: shows the device and a level meter
 ```
+
+If people can't hear you, run `/mictest`. Calls use the Windows default mic unless you set one with `/mic`, and on PCs with a headset, a webcam, and virtual mixers, the default is often not the mic you're talking into.
 
 When someone calls you, lowcord prints a green `☎ <name> is calling you` line with a bell.
 
@@ -225,7 +229,7 @@ Compiling all that into lowcord would add a C++ toolchain to the build, make the
 - It's a **bare Win32 window with a WebView2 control**. WebView2 is the Chromium engine that already ships with Windows 11, so nothing gets downloaded or installed.
 - There's **no browser around it**: no tabs, address bar, extensions, sync, history, autofill, devtools, or context menu. It loads one Discord page and nothing else.
 - Your **token is passed in through the environment** (never on the command line) and put into the page, so there's no separate login.
-- **Microphone access is pre-granted** for discord.com only, so there's no permission prompt. Notifications are denied.
+- **Microphone access is pre-granted**, so there's no permission prompt, and the mic you chose with `/mic` is used. (The WebView2 binding's per-permission lookup is broken upstream, so the window allows everything at the WebView2 level and switches off notifications in the page. It only ever loads discord.com.)
 - It **presses the call/join button for you**, and **exits on its own when the call ends**. Between calls it uses **0 MB**, because it isn't running.
 
 Discord's web client runs DAVE in WebAssembly with WebRTC encoded transforms. Both were verified working inside the helper.

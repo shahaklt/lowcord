@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"time"
 	"unsafe"
 
 	webview2 "github.com/jchv/go-webview2"
@@ -48,7 +49,62 @@ const script = `(() => {
   if (window.top !== window || location.hostname !== 'discord.com') return;
   const T = %TOKEN%;
   if (T) try { localStorage.setItem('token', JSON.stringify(T)); } catch (e) {}
+  // Every permission is allowed at the WebView2 level (see main), so turn
+  // desktop notifications off here: Discord's own popups aren't wanted.
+  try {
+    Notification.requestPermission = () => Promise.resolve('denied');
+    Object.defineProperty(Notification, 'permission', { get: () => 'denied' });
+  } catch (e) {}
+
+  // Use the mic chosen with lowcord's /mic (name substring) whenever Discord
+  // asks for the system default.
+  const MIC = %MIC%;
+  if (MIC && navigator.mediaDevices) {
+    const md = navigator.mediaDevices, gum = md.getUserMedia.bind(md);
+    const find = async () => {
+      let ds = await md.enumerateDevices();
+      if (!ds.some(d => d.label)) { (await gum({ audio: true })).getTracks().forEach(t => t.stop()); ds = await md.enumerateDevices(); }
+      return ds.find(d => d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications' &&
+                          d.label.toLowerCase().includes(MIC.toLowerCase()));
+    };
+    md.getUserMedia = async (c) => {
+      if (c && c.audio) {
+        const a = typeof c.audio === 'object' ? c.audio : {};
+        let cur = a.deviceId;
+        if (cur && typeof cur === 'object') cur = cur.exact || cur.ideal;
+        if (Array.isArray(cur)) cur = cur[0];
+        if (!cur || cur === 'default' || cur === 'communications') {
+          const d = await find();
+          if (d) c = Object.assign({}, c, { audio: Object.assign({}, a, { deviceId: { exact: d.deviceId } }) });
+        }
+      }
+      return gum(c);
+    };
+  }
+
   const mode = %MODE%;
+  if (mode === 'mictest') {
+    (async () => {
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const tr = s.getAudioTracks()[0];
+        const ctx = new AudioContext(), an = ctx.createAnalyser();
+        ctx.createMediaStreamSource(s).connect(an);
+        const buf = new Float32Array(an.fftSize);
+        let peak = 0;
+        const t0 = Date.now();
+        while (Date.now() - t0 < 4000) {
+          await new Promise(r => setTimeout(r, 50));
+          an.getFloatTimeDomainData(buf);
+          for (const v of buf) peak = Math.max(peak, Math.abs(v));
+        }
+        tr.stop();
+        window.lowcordReport('OK|' + tr.label + '|' + peak.toFixed(4));
+      } catch (e) { window.lowcordReport('ERR|' + e.name + ': ' + e.message + '|0'); }
+      window.lowcordHangup();
+    })();
+    return;
+  }
   const q = s => document.querySelector(s);
   const btn = re => [...document.querySelectorAll('button,[role=button]')]
     .find(b => re.test((b.getAttribute('aria-label') || b.textContent || '').trim()));
@@ -92,19 +148,27 @@ func main() {
 	}
 	defer w.Destroy()
 
-	// The high-level wrapper doesn't expose permissions; reach the Chromium
-	// instance it holds and pre-grant the mic so no prompt appears.
+	// The high-level wrapper doesn't expose permissions, so reach the Chromium
+	// instance it holds. Its per-kind lookup is broken upstream (it passes the
+	// kind *value* where WebView2 wants a pointer, so every request reads as
+	// "unknown"), which left the mic stuck behind a prompt. Allow globally
+	// instead: this window only ever loads discord.com, and notifications are
+	// switched off in the page script.
 	if f := reflect.ValueOf(w).Elem().FieldByName("browser"); f.IsValid() {
 		if c, ok := reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem().Interface().(*edge.Chromium); ok {
-			c.SetPermission(edge.CoreWebView2PermissionKindMicrophone, edge.CoreWebView2PermissionStateAllow)
-			c.SetPermission(edge.CoreWebView2PermissionKindNotifications, edge.CoreWebView2PermissionStateDeny)
+			c.SetGlobalPermission(edge.CoreWebView2PermissionStateAllow)
 		}
 	}
 
 	w.Bind("lowcordHangup", func() { w.Terminate() })
+	w.Bind("lowcordReport", func(s string) { os.Stdout.WriteString(s + "\n") })
+	if mode == "mictest" {
+		go func() { time.Sleep(25 * time.Second); w.Dispatch(w.Terminate) }()
+	}
 	tok, _ := json.Marshal(token)
 	md, _ := json.Marshal(mode)
-	w.Init(strings.NewReplacer("%TOKEN%", string(tok), "%MODE%", string(md)).Replace(script))
+	mic, _ := json.Marshal(os.Getenv("LOWCORD_CALL_MIC"))
+	w.Init(strings.NewReplacer("%TOKEN%", string(tok), "%MODE%", string(md), "%MIC%", string(mic)).Replace(script))
 	w.Navigate(url)
 	w.Run()
 }

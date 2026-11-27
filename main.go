@@ -244,6 +244,8 @@ func helpText() string {
 		row("/call [n|name]", "call the open DM, or a DM by number/name") +
 		row("/vc [n|name]", "list / join voice channels in this server") +
 		row("/answer", "pick up the last incoming call") +
+		row("/mic [name]", "pick the call mic by name, e.g. /mic c920") +
+		row("/mictest", "check which mic calls use and that it hears you") +
 		section("misc") + "\n" +
 		row("/mem", "show memory use") +
 		row("/clear", "clear the screen") +
@@ -265,7 +267,7 @@ func (c *client) line(l string) bool {
 	}
 	cmd, arg, _ := strings.Cut(l[1:], " ")
 	arg = strings.TrimSpace(arg)
-	if !c.started && cmd != "q" && cmd != "quit" && cmd != "logout" && cmd != "help" && cmd != "mem" {
+	if !c.started && cmd != "q" && cmd != "quit" && cmd != "logout" && cmd != "help" && cmd != "mem" && cmd != "mic" && cmd != "mictest" {
 		c.print(info("still connecting..."))
 		return false
 	}
@@ -391,6 +393,48 @@ func (c *client) line(l string) bool {
 		}
 		c.startCall("join", "https://discord.com/channels/"+ch.GuildID+"/"+ch.ID,
 			paint(cGreen, "🔊 "+ch.Name), "click Join Voice if it doesn't connect")
+	case "mic":
+		if arg == "" {
+			if m := loadMic(); m != "" {
+				c.print(info("calls use the mic matching \"" + m + "\"  (/mic default to reset, /mic <name> to change)"))
+			} else {
+				c.print(info("calls use the Windows default mic  (/mic <name>, e.g. /mic c920)"))
+			}
+			return false
+		}
+		if strings.EqualFold(arg, "default") {
+			arg = ""
+		}
+		if err := saveMic(arg); err != nil {
+			c.print(warn("mic: " + err.Error()))
+			return false
+		}
+		if arg == "" {
+			c.print(okMsg("calls will use the Windows default mic"))
+		} else {
+			c.print(okMsg("calls will use the mic whose name contains \"" + arg + "\""))
+		}
+	case "mictest":
+		c.print(paint(cGreen, " 🎙 ") + "testing your call mic: talk for 4 seconds...")
+		go func() {
+			dev, peak, err := micTest()
+			c.ui <- func() {
+				if err != nil {
+					c.print(warn("mic test failed: " + err.Error()))
+					return
+				}
+				bar := int(peak * 30)
+				if bar > 30 {
+					bar = 30
+				}
+				meter := paint(cGreen, strings.Repeat("█", bar)) + paint(cMuted, strings.Repeat("░", 30-bar))
+				verdict := okMsg("hearing you")
+				if peak < 0.02 {
+					verdict = warn("almost silent: wrong mic, muted, or you didn't talk")
+				}
+				c.print(info("device: ") + bold(dev) + "\n " + meter + fmt.Sprintf(" %.2f  ", peak) + verdict)
+			}
+		}()
 	case "answer":
 		if c.ringing == nil {
 			c.print(info("no incoming call"))
