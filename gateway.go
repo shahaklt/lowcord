@@ -387,7 +387,7 @@ func (g *Gateway) sendHeartbeat() {
 // right after decoding the envelope.
 var wanted = map[string]bool{
 	"MESSAGE_CREATE": true, "GUILD_CREATE": true, "GUILD_DELETE": true,
-	"CHANNEL_CREATE": true, "CHANNEL_DELETE": true, "READY_SUPPLEMENTAL": false,
+	"CHANNEL_CREATE": true, "CHANNEL_DELETE": true, "CALL_CREATE": true,
 }
 
 // Capability bits (docs.discord.food): only ones that shrink READY or

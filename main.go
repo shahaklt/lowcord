@@ -20,6 +20,7 @@ import (
 type gInfo struct {
 	id, name string
 	chans    []*Channel // visible text channels, display order
+	vchans   []*Channel // visible voice/stage channels
 	headers  map[string]string
 	roles    map[string]string // role id -> name
 }
@@ -39,6 +40,7 @@ type client struct {
 	oldest  string
 	lastMsg string
 	notify  *Channel
+	ringing *Channel // last incoming call
 	ackID   string
 	ackTmr  *time.Timer
 	input   []rune
@@ -238,6 +240,10 @@ func helpText() string {
 		row("<text>", "send to the open channel  (//x sends /x)") +
 		row("/r <text>", "reply to the latest message") +
 		row("/m", "load older messages") +
+		section("voice") + "\n" +
+		row("/call [n|name]", "call the open DM, or a DM by number/name") +
+		row("/vc [n|name]", "list / join voice channels in this server") +
+		row("/answer", "pick up the last incoming call") +
 		section("misc") + "\n" +
 		row("/mem", "show memory use") +
 		row("/clear", "clear the screen") +
@@ -347,6 +353,51 @@ func (c *client) line(l string) bool {
 			return false
 		}
 		c.history(c.cur, c.oldest)
+	case "call":
+		ch := c.cur
+		if arg != "" {
+			if c.dmSnap == nil {
+				c.dmSnap = c.sortedDMs()
+			}
+			ch = pick(c.dmSnap, arg, c.dmName)
+		}
+		if ch == nil || ch.GuildID != "" {
+			c.print(warn("open a DM first (/d), or /call <n|name>; for servers use /vc"))
+			return false
+		}
+		c.startCall("call", "https://discord.com/channels/@me/"+ch.ID,
+			paint(cPink, "@"+c.dmName(ch)), "click the phone icon at the top to ring them")
+	case "vc":
+		if c.curG == nil {
+			c.print(warn("pick a server first: /g"))
+			return false
+		}
+		if arg == "" {
+			var b strings.Builder
+			b.WriteString(header(gradient("✦ "+c.curG.name)+paint(cMuted, "  ›  voice")) + "\n")
+			for i, ch := range c.curG.vchans {
+				b.WriteString(num(i+1) + paint(cGreen, "🔊 ") + paint(cText, ch.Name) + "\n")
+			}
+			if len(c.curG.vchans) == 0 {
+				b.WriteString(info("no voice channels you can see") + "\n")
+			}
+			c.print(strings.TrimRight(b.String(), "\n"))
+			return false
+		}
+		ch := pick(c.curG.vchans, arg, func(ch *Channel) string { return ch.Name })
+		if ch == nil {
+			c.print(warn("no such voice channel"))
+			return false
+		}
+		c.startCall("join", "https://discord.com/channels/"+ch.GuildID+"/"+ch.ID,
+			paint(cGreen, "🔊 "+ch.Name), "click Join Voice if it doesn't connect")
+	case "answer":
+		if c.ringing == nil {
+			c.print(info("no incoming call"))
+			return false
+		}
+		c.startCall("answer", "https://discord.com/channels/@me/"+c.ringing.ID,
+			paint(cPink, "@"+c.dmName(c.ringing)), "click the green Join button")
 	case "r":
 		if c.cur == nil || c.lastMsg == "" || arg == "" {
 			c.print(info("usage: /r <text>  (replies to the latest message)"))
@@ -410,6 +461,26 @@ func (c *client) open(ch *Channel) {
 	}
 	c.print(header(where))
 	c.history(ch, "")
+}
+
+func (c *client) startCall(mode, url, who, hint string) {
+	cfg, _ := os.UserConfigDir()
+	_, err := os.Stat(cfg + "/lowcord/voice-profile")
+	firstFallback := err != nil
+	helper, err := openCallWindow(mode, url, c.token)
+	if err != nil {
+		c.print(warn("call: " + err.Error()))
+		return
+	}
+	c.print(paint(cGreen, " ☎ ") + "opening call window for " + who)
+	if helper {
+		c.print(info("it connects on its own; if it doesn't, " + hint + ". It closes itself when the call ends"))
+		return
+	}
+	c.print(info(hint + "; close the window to hang up"))
+	if firstFallback {
+		c.print(info("first call: log in to Discord once in that window; it remembers you after that"))
+	}
 }
 
 func (c *client) history(ch *Channel, before string) {
@@ -538,6 +609,23 @@ func (c *client) event(ev event) {
 			where = g.name + " (thread)"
 		}
 		c.print("\a" + paint(cYellow, "▌ ⚑ ") + bold(paint(cYellow, where)) + paint(cMuted, "  (/j to open)") + "\n" + paint(cYellow, "▌ ") + c.fmtMsg(&m))
+	case "CALL_CREATE":
+		var call struct {
+			ChannelID string   `json:"channel_id"`
+			Ringing   []string `json:"ringing"`
+		}
+		if json.Unmarshal(ev.d, &call) != nil {
+			return
+		}
+		for _, id := range call.Ringing {
+			if id == c.me.ID {
+				if ch := c.chans[call.ChannelID]; ch != nil {
+					c.ringing = ch
+					c.print("\a" + paint(cGreen, "▌ ☎ ") + bold(paint(cGreen, c.dmName(ch)+" is calling you")) +
+						paint(cMuted, "   /answer to pick up"))
+				}
+			}
+		}
 	case "CHANNEL_CREATE":
 		var ch Channel
 		if json.Unmarshal(ev.d, &ch) == nil {
@@ -706,7 +794,11 @@ func (c *client) buildGuild(g *Guild, myRoles []string) *gInfo {
 		if (ch.Type == 0 || ch.Type == 5) && canSee(src) {
 			gi.chans = append(gi.chans, ch)
 		}
+		if (ch.Type == 2 || ch.Type == 13) && canSee(src) {
+			gi.vchans = append(gi.vchans, ch)
+		}
 	}
+	sort.SliceStable(gi.vchans, func(i, j int) bool { return gi.vchans[i].Position < gi.vchans[j].Position })
 	catPos := func(ch *Channel) int {
 		if p := cats[ch.ParentID]; p != nil {
 			return p.Position
